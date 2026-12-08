@@ -16,6 +16,21 @@ edition = { workspace = true }
 include = ["**/*.rs", "Cargo.toml"]
 rust-version = { workspace = true }
 
+[features]
+default = ["derive", "rustls-tls", "tokio/rt-multi-thread"]
+integration-tests = []
+
+# Provide derive(CouchDocument) macros.
+derive = ["couch_rs_derive"]
+
+# tls backend, copied from reqwest
+native-tls = ["reqwest/native-tls"]
+native-tls-no-alpn = ["reqwest/native-tls-no-alpn"]
+native-tls-vendored = ["reqwest/native-tls-vendored"]
+native-tls-vendored-no-alpn = ["reqwest/native-tls-vendored-no-alpn"]
+rustls-no-provider = ["reqwest/rustls-no-provider"]
+rustls-tls = ["reqwest/rustls"]
+
 [lib]
 doctest = false
 
@@ -41,21 +56,6 @@ features = ["gzip", "json", "query", "stream"]
 
 [dev-dependencies]
 tokio = { version = "1.49.0", features = ["macros", "rt-multi-thread"] }
-
-[features]
-default = ["derive", "native-tls", "tokio/rt-multi-thread"]
-integration-tests = []
-
-# Provide derive(CouchDocument) macros.
-derive = ["couch_rs_derive"]
-
-# tls backend, copied from reqwest
-native-tls = ["reqwest/native-tls"]
-native-tls-no-alpn = ["reqwest/native-tls-no-alpn"]
-native-tls-vendored = ["reqwest/native-tls-vendored"]
-native-tls-vendored-no-alpn = ["reqwest/native-tls-vendored-no-alpn"]
-rustls-no-provider = ["reqwest/rustls-no-provider"]
-rustls-tls = ["reqwest/rustls"]
 
 [lints]
 workspace = true
