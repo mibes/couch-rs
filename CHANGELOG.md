@@ -5,7 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
-## [Unreleased](https://github.com/mibes/couch-rs/compare/0.13.0...develop) - ReleaseDate
+## [Unreleased](https://github.com/mibes/couch-rs/compare/0.14.1...develop) - ReleaseDate
+
+## [0.14.1] - 2026-12-18
+
+### Added
+
+- Document id validation before path-based requests (`get`, `save`, `exists`, `remove`, `execute_update`)
+- Shared URL path-segment encoding helper (`encode_path_segment`) used for document ids, design/view names, and database names
+
+### Changed
+
+- Path-based APIs reject empty document ids with `404` without contacting the server
+- Path-based APIs reject document ids that start with `_` with `400` (use design-document helpers for `_design` / `_local`)
+- Client database APIs reject empty database names with `400` without contacting the server
+- Design/view/update/compact path builders reject empty design or view names with `400`
+- Database name encoding no longer uses `NON_ALPHANUMERIC`; the same path-segment encoder is used (`+` / `/` encoded, `_` `$` `(` `)` `-` left literal)
+- `Database::name()` may return a differently encoded path form than in 0.14.0 for names containing characters such as `_` or `-` (logical `client.db("…")` names are unchanged)
+
+### Fixed
+
+- Encode `+` as `%2B` in path segments so CouchDB does not treat it as a space (`chttpd.decode_plus_to_space`)
+- Encode `delete_index` design-doc and index name path segments; reject empty values
 
 ## [0.13.0] - 2026-01-26
 

@@ -2,6 +2,7 @@ use crate::{
     changes::ChangesStream,
     client::{Client, is_accepted, is_ok},
     document::{DocumentCollection, ID_FIELD, REV_FIELD, TypedCouchDocument},
+    document_id::{encode_path_segment, validate_document_id, validate_non_empty},
     error::{CouchError, CouchResult, ErrorMessage},
     types::{
         design::DesignCreated,
@@ -86,38 +87,49 @@ impl Database {
     }
 
     fn create_raw_path(&self, id: &str) -> String {
-        format!("{}/{}", self.name, id)
+        format!("{}/{id}", self.name)
     }
 
-    fn create_document_path(&self, id: &str) -> String {
-        let encoded = url_encode!(id);
-        format!("{}/{}", self.name, encoded)
+    fn create_document_path(&self, id: &str) -> CouchResult<String> {
+        validate_document_id(id)?;
+        let encoded_id = encode_path_segment(id);
+        Ok(format!("{}/{encoded_id}", self.name))
     }
 
-    fn create_design_path(&self, id: &str) -> String {
-        let encoded = url_encode!(id);
-        format!("{}/_design/{}", self.name, encoded)
+    fn create_design_path(&self, id: &str) -> CouchResult<String> {
+        validate_non_empty(id, "design name")?;
+        let encoded_id = encode_path_segment(id);
+        Ok(format!("{}/_design/{encoded_id}", self.name))
     }
 
-    fn create_query_view_path(&self, design_id: &str, view_id: &str) -> String {
-        let encoded_design = url_encode!(design_id);
-        let encoded_view = url_encode!(view_id);
-        format!("{}/_design/{}/_view/{}", self.name, encoded_design, encoded_view)
+    fn create_query_view_path(&self, design_id: &str, view_id: &str) -> CouchResult<String> {
+        validate_non_empty(design_id, "design name")?;
+        validate_non_empty(view_id, "view name")?;
+        let encoded_design_id = encode_path_segment(design_id);
+        let encoded_view_id = encode_path_segment(view_id);
+        Ok(format!(
+            "{}/_design/{encoded_design_id}/_view/{encoded_view_id}",
+            self.name
+        ))
     }
 
-    fn create_execute_update_path(&self, design_id: &str, update_id: &str, document_id: &str) -> String {
-        let encoded_design = url_encode!(design_id);
-        let encoded_update = url_encode!(update_id);
-        let encoded_document = url_encode!(document_id);
-        format!(
-            "{}/_design/{}/_update/{}/{}",
-            self.name, encoded_design, encoded_update, encoded_document
-        )
+    fn create_execute_update_path(&self, design_id: &str, update_id: &str, document_id: &str) -> CouchResult<String> {
+        validate_non_empty(design_id, "design name")?;
+        validate_non_empty(update_id, "update name")?;
+        validate_document_id(document_id)?;
+        let encoded_design_id = encode_path_segment(design_id);
+        let encoded_update_id = encode_path_segment(update_id);
+        let encoded_document_id = encode_path_segment(document_id);
+        Ok(format!(
+            "{}/_design/{encoded_design_id}/_update/{encoded_update_id}/{encoded_document_id}",
+            self.name,
+        ))
     }
 
-    fn create_compact_path(&self, design_name: &str) -> String {
-        let encoded_design = url_encode!(design_name);
-        format!("{}/_compact/{}", self.name, encoded_design)
+    fn create_compact_path(&self, design_name: &str) -> CouchResult<String> {
+        validate_non_empty(design_name, "design name")?;
+        let encoded_design_name = encode_path_segment(design_name);
+        Ok(format!("{}/_compact/{encoded_design_name}", self.name))
     }
 
     /// Launches the compact process
@@ -140,11 +152,18 @@ impl Database {
 
     /// Starts the compaction of a given index
     pub async fn compact_index(&self, index: &str) -> bool {
-        let request = self.client.post(&self.create_compact_path(index), String::new());
+        let Ok(path) = self.create_compact_path(index) else {
+            return false;
+        };
+        let request = self.client.post(&path, String::new());
         is_accepted(request).await
     }
 
-    /// Checks if a document ID exists
+    /// Checks if a document ID exists.
+    ///
+    /// Empty ids and ids that start with `_` are treated as missing (`false`) without
+    /// contacting the server. Design documents are not checked via this API — use the
+    /// design-document helpers (for example [`Self::get_design_info`]) instead.
     ///
     /// Usage:
     /// ```
@@ -157,16 +176,19 @@ impl Database {
     ///     let client = couch_rs::Client::new_local_test()?;
     ///     let db = client.db(TEST_DB).await?;
     ///
-    ///     // check if the design document "_design/clip_view" exists
-    ///     if db.exists("_design/clip_view").await {
-    ///         println!("The design document exists");
+    ///     if db.exists("my_document").await {
+    ///         println!("The document exists");
     ///     }
     ///
     ///     return Ok(());
     /// }
     /// ```
     pub async fn exists(&self, id: &str) -> bool {
-        let request = self.client.head(&self.create_document_path(id), None);
+        let Ok(path) = self.create_document_path(id) else {
+            // Empty / illegal underscore ids never hit the network; treat as missing.
+            return false;
+        };
+        let request = self.client.head(&path, None);
         is_ok(request).await
     }
 
@@ -234,7 +256,7 @@ impl Database {
     pub async fn get<T: TypedCouchDocument>(&self, id: &str) -> CouchResult<T> {
         let value: Value = self
             .client
-            .get(&self.create_document_path(id), None)
+            .get(&self.create_document_path(id)?, None)
             .send()
             .await?
             .error_for_status()?
@@ -299,6 +321,11 @@ impl Database {
     ///
     /// # Errors
     /// Returns a `CouchError` if the bulk operation fails, documents cannot be serialized, or the response size doesn't match the request.
+    ///
+    /// Document ids are sent in the JSON body (not as URL path segments), so underscore-prefixed
+    /// `_id` values are not rejected by local path validation here. `CouchDB` will still reject
+    /// illegal ids (for example with `illegal_docid`); use design-document APIs for `_design` /
+    /// `_local` documents.
     pub async fn bulk_docs<T: TypedCouchDocument>(
         &self,
         raw_docs: &mut [T],
@@ -307,7 +334,8 @@ impl Database {
             .iter()
             .map(|doc| to_upsert_value(doc))
             .collect::<CouchResult<_>>()?;
-        let body = format!(r#"{{"docs":{} }}"#, to_string(&upsert_values)?);
+        let docs_json = to_string(&upsert_values)?;
+        let body = format!(r#"{{"docs":{docs_json} }}"#);
         let response = self
             .client
             .post(&self.create_raw_path("_bulk_docs"), body)
@@ -570,7 +598,7 @@ impl Database {
         view_name: &str,
         queries: QueriesParams,
     ) -> CouchResult<Vec<ViewCollection<Value, Value, Value>>> {
-        self.query_view_many(&self.create_query_view_path(design_name, view_name), queries)
+        self.query_view_many(&self.create_query_view_path(design_name, view_name)?, queries)
             .await
     }
 
@@ -781,7 +809,7 @@ impl Database {
     pub async fn save<T: TypedCouchDocument>(&self, doc: &mut T) -> DocumentCreatedResult {
         let id = doc.get_id().to_string();
         let body = to_string(&doc)?;
-        let response = self.client.put(&self.create_document_path(&id), body).send().await?;
+        let response = self.client.put(&self.create_document_path(&id)?, body).send().await?;
         let status = response.status();
         let data: DocumentCreatedResponse = response.json().await?;
 
@@ -825,6 +853,11 @@ impl Database {
     ///
     /// # Errors
     /// Returns a `CouchError` if the document cannot be serialized, the creation fails, or the response is invalid.
+    ///
+    /// Unlike path-based APIs ([`Self::get`], [`Self::save`], [`Self::exists`], …), `create` posts the
+    /// document to `/{db}` and puts `_id` in the JSON body. Local path validation therefore does not
+    /// run on `_id` here: an underscore-prefixed id is forwarded to `CouchDB`, which rejects illegal
+    /// ids itself. Prefer design-document helpers for `_design` / `_local` documents.
     pub async fn create<T: TypedCouchDocument>(&self, doc: &mut T) -> DocumentCreatedResult {
         let value = to_create_value(doc)?;
         let response = self.client.post(&self.name, to_string(&value)?).send().await?;
@@ -978,7 +1011,7 @@ impl Database {
         let doc: Value = views.into();
         let response = self
             .client
-            .put(&self.create_design_path(design_name), to_string(&doc)?)
+            .put(&self.create_design_path(design_name)?, to_string(&doc)?)
             .send()
             .await?;
 
@@ -1071,7 +1104,7 @@ impl Database {
         }
 
         self.client
-            .post(&self.create_query_view_path(design_name, view_name), js!(&options))
+            .post(&self.create_query_view_path(design_name, view_name)?, js!(&options))
             .send()
             .await?
             .error_for_status()?
@@ -1097,7 +1130,7 @@ impl Database {
         };
 
         self.client
-            .put(&self.create_execute_update_path(design_id, name, document_id), body)
+            .put(&self.create_execute_update_path(design_id, name, document_id)?, body)
             .send()
             .await?
             .error_for_status()?
@@ -1137,7 +1170,7 @@ impl Database {
         let mut h = HashMap::new();
         h.insert(s!("rev"), doc.get_rev().into_owned());
 
-        let request = self.client.delete(&self.create_document_path(&doc.get_id()), Some(&h));
+        let request = self.client.delete(&self.create_document_path(&doc.get_id())?, Some(&h));
         match request.send().await.and_then(reqwest::Response::error_for_status) {
             Ok(_) => Ok(()),
             Err(e) => {
@@ -1264,7 +1297,11 @@ impl Database {
     /// # Errors
     /// Returns a `CouchError` if the request fails or the response cannot be deserialized.
     pub async fn delete_index(&self, ddoc: DocumentId, name: String) -> CouchResult<bool> {
-        let uri = format!("_index/{ddoc}/json/{name}");
+        validate_non_empty(&ddoc, "index design document")?;
+        validate_non_empty(&name, "index name")?;
+        let encoded_ddoc = encode_path_segment(&ddoc);
+        let encoded_name = encode_path_segment(&name);
+        let uri = format!("_index/{encoded_ddoc}/json/{encoded_name}");
 
         match self
             .client
@@ -1321,7 +1358,8 @@ impl Database {
     /// # Errors
     /// Returns a `CouchError` if the request fails or the response cannot be deserialized.
     pub async fn get_design_info(&self, design_name: &str) -> CouchResult<DesignInfo> {
-        let uri = format!("{}/_info", self.create_design_path(design_name));
+        let design_path = self.create_design_path(design_name)?;
+        let uri = format!("{design_path}/_info");
         self.client
             .get(&uri, None)
             .send()
@@ -1380,8 +1418,10 @@ fn set_if_not_empty(field_name: &str, field_value: &str, value: &mut serde_json:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::document_id::{encode_path_segment, validate_document_id};
     use http::response::Builder;
     use reqwest::{Response, ResponseBuilderExt, Url};
+    use serde_json::Value;
 
     #[test]
     fn test_document_paths() {
@@ -1389,18 +1429,103 @@ mod tests {
         let db = Database::new("testdb".to_string(), client);
         let p = db.create_raw_path("123");
         assert_eq!(p, "testdb/123");
-        let p = db.create_document_path("1+3");
-        assert_eq!(p, "testdb/1%2B3");
-        let p = db.create_design_path("view1");
+        let p = db.create_document_path("1+3").unwrap();
+        let encoded_id = encode_path_segment("1+3");
+        assert_eq!(p, format!("testdb/{encoded_id}"));
+        let p = db.create_design_path("view1").unwrap();
         assert_eq!(p, "testdb/_design/view1");
-        let p = db.create_query_view_path("design1", "view1");
+        let p = db.create_query_view_path("design1", "view1").unwrap();
         assert_eq!(p, "testdb/_design/design1/_view/view1");
-        let p = db.create_query_view_path("design+1", "view+1");
+        let p = db.create_query_view_path("design+1", "view+1").unwrap();
+        let encoded_design_id = encode_path_segment("design+1");
+        let encoded_view_id = encode_path_segment("view+1");
+        assert_eq!(p, format!("testdb/_design/{encoded_design_id}/_view/{encoded_view_id}"));
         assert_eq!(p, "testdb/_design/design%2B1/_view/view%2B1");
-        let p = db.create_execute_update_path("design1", "update1", "123");
+        let p = db.create_execute_update_path("design1", "update1", "123").unwrap();
         assert_eq!(p, "testdb/_design/design1/_update/update1/123");
-        let p = db.create_compact_path("view1");
+        let p = db.create_compact_path("view1").unwrap();
         assert_eq!(p, "testdb/_compact/view1");
+    }
+
+    #[test]
+    fn create_document_path_encodes_url_sensitive_id() {
+        let client = Client::new_local_test().unwrap();
+        let db = Database::new("testdb".to_string(), client);
+        let p = db.create_document_path("a/b").unwrap();
+        assert_eq!(p, "testdb/a%2Fb");
+        let p = db.create_document_path("a b").unwrap();
+        assert_eq!(p, "testdb/a%20b");
+    }
+
+    #[test]
+    fn create_document_path_rejects_empty_and_underscore_ids() {
+        let client = Client::new_local_test().unwrap();
+        let db = Database::new("testdb".to_string(), client);
+        assert!(db.create_document_path("").unwrap_err().is_not_found());
+        let err = db.create_document_path("_all_docs").unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("underscore"));
+        assert!(db.create_document_path("_design/views").is_err());
+    }
+
+    #[test]
+    fn design_and_view_paths_reject_empty_names() {
+        let client = Client::new_local_test().unwrap();
+        let db = Database::new("testdb".to_string(), client);
+        assert_eq!(
+            db.create_design_path("").unwrap_err().status(),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            db.create_query_view_path("", "view").unwrap_err().status(),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            db.create_query_view_path("design", "").unwrap_err().status(),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            db.create_execute_update_path("", "update", "doc").unwrap_err().status(),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            db.create_execute_update_path("design", "", "doc").unwrap_err().status(),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            db.create_compact_path("").unwrap_err().status(),
+            Some(StatusCode::BAD_REQUEST)
+        );
+    }
+
+    /// Unreachable port: if validation runs first, we get 404 — not a connection error.
+    #[tokio::test]
+    async fn get_empty_id_is_not_found_without_http() {
+        let client = Client::new("http://127.0.0.1:1", "u", "p").unwrap();
+        let db = Database::new("testdb".to_string(), client);
+        let err = db.get::<Value>("").await.expect_err("empty id must fail");
+        assert!(
+            err.is_not_found(),
+            "empty id must be not-found without contacting the server, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_illegal_underscore_id_fails_without_http() {
+        let client = Client::new("http://127.0.0.1:1", "u", "p").unwrap();
+        let db = Database::new("testdb".to_string(), client);
+        let err = db.get::<Value>("_all_docs").await.expect_err("underscore id must fail");
+        assert!(
+            !err.is_not_found(),
+            "illegal underscore id must not look like a missing document"
+        );
+        let msg = err.to_string().to_lowercase();
+        assert!(msg.contains("_all_docs") && (msg.contains("underscore") || msg.contains("illegal")));
+    }
+
+    #[test]
+    fn validate_document_id_is_shared() {
+        // Sanity: database path building relies on the shared helper.
+        assert!(validate_document_id("ok-doc").is_ok());
     }
 
     fn build_json_response(body: &'static str) -> Response {
