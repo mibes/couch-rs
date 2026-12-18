@@ -5,14 +5,13 @@ use crate::{
     types::system::{CouchResponse, CouchStatus, DbInfo},
 };
 use base64::engine::general_purpose;
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{
     Method, RequestBuilder, StatusCode, Url,
     header::{self, CONTENT_TYPE, HeaderMap, HeaderValue, REFERER, USER_AGENT},
 };
-use std::{collections::HashMap, io::Write};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
+use std::{collections::HashMap, io::Write};
 
 fn construct_json_headers(uri: Option<&str>) -> HeaderMap {
     let mut headers = HeaderMap::new();
@@ -197,10 +196,12 @@ impl Client {
         Ok(data)
     }
 
-    fn build_dbname(&self, dbname: &str) -> String {
-        // percent encode the dbname to ensure special characters are not misinterpreted
-        let dbname = utf8_percent_encode(dbname, NON_ALPHANUMERIC).to_string();
-        format!("{}{}", self.db_prefix, dbname)
+    fn build_dbname(&self, dbname: &str) -> CouchResult<String> {
+        // Same path-segment encoding as document/design ids: encode `/` and `+` (and other
+        // URL-significant chars), but leave CouchDB-allowed name chars like `_` unencoded.
+        crate::document_id::validate_non_empty(dbname, "database name")?;
+        let dbname = crate::document_id::encode_path_segment(dbname);
+        Ok(format!("{}{dbname}", self.db_prefix))
     }
 
     /// Connect to an existing database, or create a new one, when this one does not exist.
@@ -208,7 +209,7 @@ impl Client {
     /// # Errors
     /// Returns a `CouchError` if the request fails.
     pub async fn db(&self, dbname: &str) -> CouchResult<Database> {
-        let name = self.build_dbname(dbname);
+        let name = self.build_dbname(dbname)?;
 
         let db = Database::new(name.clone(), self.clone());
 
@@ -229,7 +230,7 @@ impl Client {
     /// # Errors
     /// Returns a `CouchError` if the request fails.
     pub async fn make_db(&self, dbname: &str) -> CouchResult<Database> {
-        let name = self.build_dbname(dbname);
+        let name = self.build_dbname(dbname)?;
 
         let db = Database::new(name.clone(), self.clone());
 
@@ -256,7 +257,7 @@ impl Client {
     /// Returns a `CouchError` if the request fails.
     pub async fn destroy_db(&self, dbname: &str) -> CouchResult<bool> {
         let response = self
-            .delete(&self.build_dbname(dbname), None)
+            .delete(&self.build_dbname(dbname)?, None)
             .headers(construct_json_headers(None))
             .send()
             .await?;
@@ -291,7 +292,7 @@ impl Client {
     /// # Errors
     /// Returns a `CouchError` if the request fails.
     pub async fn exists(&self, dbname: &str) -> CouchResult<bool> {
-        let result = self.head(&self.build_dbname(dbname), None).send().await?;
+        let result = self.head(&self.build_dbname(dbname)?, None).send().await?;
         Ok(result.status().is_success())
     }
 
@@ -302,7 +303,7 @@ impl Client {
     /// Returns a `CouchError` if the request fails.
     pub async fn get_info(&self, dbname: &str) -> CouchResult<DbInfo> {
         let response = self
-            .get(&self.build_dbname(dbname), None)
+            .get(&self.build_dbname(dbname)?, None)
             .send()
             .await?
             .error_for_status()?;
@@ -385,5 +386,28 @@ impl Client {
 
     pub(crate) fn delete(&self, path: &str, args: Option<&HashMap<String, String>>) -> RequestBuilder {
         self.req(Method::DELETE, path, args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn empty_dbname_is_rejected_without_http() {
+        let client = Client::new("http://127.0.0.1:1", "u", "p").unwrap();
+        let err = client.db("").await.expect_err("empty dbname must fail");
+        assert_eq!(err.status(), Some(StatusCode::BAD_REQUEST));
+        assert!(
+            err.to_string().to_lowercase().contains("empty"),
+            "error should mention empty name, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_dbname_rejects_make_db_without_http() {
+        let client = Client::new("http://127.0.0.1:1", "u", "p").unwrap();
+        let err = client.make_db("").await.expect_err("empty dbname must fail");
+        assert_eq!(err.status(), Some(StatusCode::BAD_REQUEST));
     }
 }

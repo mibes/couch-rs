@@ -178,16 +178,13 @@ mod macros {
             tspec_ms!(tm)
         }};
     }
-
-    /// Url encode path segments
-    macro_rules! url_encode {
-        ($id:ident) => {{ url::form_urlencoded::byte_serialize($id.as_bytes()).collect::<String>() }};
-    }
 }
 
 mod client;
 /// Database operations on a `CouchDB` Database.
 pub mod database;
+/// Document id validation and shared URL path-segment encoding.
+pub mod document_id;
 
 /// Typed Database operations on a `CouchDB` Database.
 pub mod typed;
@@ -293,14 +290,39 @@ mod couch_rs_tests {
             // Lowercase characters (a-z)
             // Digits (0-9)
             // Any of the characters _, $, (, ), +, -, and /.
+            //
+            // Single path-segment encoder must be enough: encode + and /, leave _ $ ( ) - alone.
             let client = Client::new_local_test().unwrap();
             let dbname = "abcdefghijklmnopqrstuvwxyz+0123456789_$()-/";
+            assert_eq!(
+                crate::document_id::encode_path_segment(dbname),
+                "abcdefghijklmnopqrstuvwxyz%2B0123456789_$()-%2F",
+                "db names share document path-segment encoding (not NON_ALPHANUMERIC)"
+            );
+            let _ = client.destroy_db(dbname).await;
             let dbw = client.db(dbname).await;
             assert!(dbw.is_ok());
-            assert!(client.exists(dbname).await.is_ok());
+            assert!(client.exists(dbname).await.unwrap());
             let info = client.get_info(dbname).await.expect("can not get db info");
             assert_eq!(info.db_name, dbname);
             client.destroy_db(dbname).await.expect("can not destroy db");
+        }
+
+        #[tokio::test]
+        async fn should_roundtrip_db_name_with_underscore_and_plus() {
+            // Underscores must not be over-encoded (%5F); plus must be %2B so CouchDB
+            // does not turn it into a space.
+            let client = Client::new_local_test().unwrap();
+            let dbname = "app_prod+v1";
+            assert_eq!(crate::document_id::encode_path_segment(dbname), "app_prod%2Bv1");
+            let _ = client.destroy_db(dbname).await;
+            client.db(dbname).await.expect("create db with _ and +");
+            assert!(client.exists(dbname).await.unwrap());
+            let info = client.get_info(dbname).await.expect("get_info");
+            assert_eq!(info.db_name, dbname);
+            // Must not have created a space-substituted name.
+            assert!(!client.exists("app_prod v1").await.unwrap());
+            client.destroy_db(dbname).await.expect("destroy db");
         }
 
         #[tokio::test]
@@ -639,6 +661,9 @@ mod couch_rs_tests {
         #[tokio::test]
         async fn should_handle_a_document_plus() {
             let dbname = "should_handle_a_document_plus";
+            let client = Client::new_local_test().unwrap();
+            // Ensure a clean DB (prior failed runs may have left corrupted '+' / space ids).
+            let _ = client.destroy_db(dbname).await;
             let (client, db, mut doc) = setup(dbname).await;
 
             assert!(db.remove(&doc).await.is_ok());
@@ -661,6 +686,94 @@ mod couch_rs_tests {
             assert!(db.remove(&created).await.is_ok());
             // make sure db has no docs
             assert_eq!(db.get_all_raw().await.unwrap().rows.len(), 0);
+
+            teardown(client, dbname).await;
+        }
+
+        /// CouchDB decodes bare `+` in request paths as a space (`chttpd.decode_plus_to_space`).
+        /// Document ids that contain a literal `+` must therefore be sent as `%2B` on PUT/GET paths
+        /// (create via POST puts `_id` in the body, so the bug shows up on `save` / path-based ops).
+        #[tokio::test]
+        async fn should_preserve_plus_signs_in_document_id_paths() {
+            let dbname = "should_preserve_plus_signs_in_document_id_paths";
+            let client = Client::new_local_test().unwrap();
+            let db = client.db(dbname).await.unwrap();
+
+            let id = "order+42";
+            let mut doc = json!({ "_id": id, "ok": true });
+            // save uses PUT /{db}/{id} — the path encoder must use %2B, not a raw '+'.
+            db.save(&mut doc).await.expect("save document id containing '+'");
+            assert_eq!(doc.get_id().as_ref(), id);
+
+            let fetched = db.get_raw(id).await.expect("get document id containing '+'");
+            assert_eq!(
+                fetched.get("_id").and_then(|v| v.as_str()),
+                Some(id),
+                "stored _id must keep literal '+' (a raw '+' in the path becomes a space in CouchDB)"
+            );
+
+            // Ensure we did not accidentally create a space-substituted sibling id.
+            assert!(
+                db.get_raw("order 42").await.is_err(),
+                "must not have created an id with '+' decoded as space"
+            );
+
+            teardown(client, dbname).await;
+        }
+
+        #[tokio::test]
+        async fn should_preserve_spaces_in_document_ids() {
+            let dbname = "should_preserve_spaces_in_document_ids";
+            let client = Client::new_local_test().unwrap();
+            let db = client.db(dbname).await.unwrap();
+
+            let id = "doc with space";
+            let mut doc = json!({ "_id": id, "ok": true });
+            db.save(&mut doc).await.expect("save document id with spaces");
+
+            let fetched = db.get_raw(id).await.expect("get document id with spaces");
+            assert_eq!(
+                fetched.get("_id").and_then(|v| v.as_str()),
+                Some(id),
+                "stored _id must keep spaces"
+            );
+
+            teardown(client, dbname).await;
+        }
+
+        #[tokio::test]
+        async fn should_preserve_spaces_in_design_document_names() {
+            let dbname = "should_preserve_spaces_in_design_document_names";
+            let client = Client::new_local_test().unwrap();
+            let db = client.db(dbname).await.unwrap();
+
+            let design_name = "design with space";
+            let view_name = "view with space";
+            db.create_view(
+                design_name,
+                CouchViews::new(
+                    view_name,
+                    CouchFunc {
+                        map: r"function(doc) { emit(doc._id, null); }".to_string(),
+                        reduce: None,
+                    },
+                ),
+            )
+            .await
+            .expect("create_view with spaces in design/view names");
+
+            let design_info = db
+                .get_design_info(design_name)
+                .await
+                .expect("get_design_info for design name with spaces");
+            assert_eq!(design_info.name, design_name);
+
+            let rows = db
+                .query_raw(design_name, view_name, None)
+                .await
+                .expect("query view whose design/view names contain spaces")
+                .rows;
+            assert!(rows.is_empty());
 
             teardown(client, dbname).await;
         }
